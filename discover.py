@@ -9,6 +9,21 @@ import torch
 from io import BytesIO
 import time
 
+# CLIP's preprocessor infers the channel axis from the array shape, so images
+# 1px or 3px tall get read as channels-first: 1px tall raises ValueError and
+# 3px tall is silently embedded wrong. Upscale tiny images (nearest keeps pixel
+# art crisp) so the shortest side is never ambiguous.
+MIN_IMAGE_SIDE = 8
+
+def open_image(binary):
+    image = Image.open(BytesIO(binary))
+    width, height = image.size
+    shortest = min(width, height)
+    if shortest < MIN_IMAGE_SIDE:
+        scale = -(-MIN_IMAGE_SIDE // shortest)
+        image = image.resize((width * scale, height * scale), Image.NEAREST)
+    return image
+
 class ImageEmbeddingContainer:
     image_embeddings = None
     content_id_sha_list = None
@@ -335,9 +350,8 @@ class Discover:
             content_type = row[3]
             if "image/" in content_type and "svg" not in content_type:
                 faiss_id = next_faiss_id
-                image_stream = BytesIO(binary_content)
                 try:
-                    image_list.append(Image.open(image_stream))
+                    image_list.append(open_image(binary_content))
                     content_id_list.append((content_id, sha256))
                 except UnidentifiedImageError as e:
                     print("Couldn't open sha256: " + sha256 + ". Not a valid image")
@@ -395,9 +409,8 @@ class Discover:
             content_type = row[3]
             if "image/" in content_type and "svg" not in content_type:
                 faiss_id = next_faiss_id
-                image_stream = BytesIO(binary_content)
                 try:
-                    img_emb = model.encode([Image.open(image_stream)])
+                    img_emb = model.encode([open_image(binary_content)])
                     embeddings_container = ImageEmbeddingContainer(img_emb, [(content_id, sha256)])
                     filtered_container = await self.nsfw_filter(model, embeddings_container)
                     if len(filtered_container.image_embeddings) > 0:
@@ -514,8 +527,7 @@ class Discover:
         return zipped
 
     async def get_image_to_image_shas(self, model, image_binary, n=5):
-        image_stream = BytesIO(image_binary)
-        image_emb = model.encode([Image.open(image_stream)])
+        image_emb = model.encode([open_image(image_binary)])
         D, I = self.index.search(image_emb, n)
         rows = await self.get_shas_by_faiss_id(I[0])
         zipped = list(map(lambda x, y: (x[0], x[1], float(y)), rows, D[0]))
@@ -535,8 +547,7 @@ class Discover:
 
     async def get_image_to_inscription_numbers(self, model, image_binary, n=5):
         t0 = time.time()
-        image_stream = BytesIO(image_binary)
-        image_emb = model.encode([Image.open(image_stream)])
+        image_emb = model.encode([open_image(image_binary)])
         t1 = time.time()
         D, I = self.index.search(image_emb, n)
         t2 = time.time()
@@ -561,10 +572,9 @@ class Discover:
         content_type = rows["content_type"]
         if "image/" in content_type and "svg" not in content_type:
             t1 = time.time()
-            image_stream = BytesIO(binary_content)
             try:
                 s1 = time.time()
-                image = Image.open(image_stream)
+                image = open_image(binary_content)
                 s2 = time.time()
                 image_emb = model.encode([image])
                 s3 = time.time()
