@@ -1,5 +1,6 @@
 import os
 import asyncio
+from typing import Optional
 from sentence_transformers import SentenceTransformer
 import threading
 from discover import Discover
@@ -13,7 +14,6 @@ if config_path is None:
     config_path = "ord.yaml"
 discover = Discover()
 model = SentenceTransformer('clip-ViT-L-14')
-index = discover.get_index(768)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -31,34 +31,41 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
+def search_filters(collection, parent, category, min_height, max_height):
+    return {"collection": collection, "parent": parent, "category": category, "min_height": min_height, "max_height": max_height}
+
 @app.get("/")
 async def hello_world():
     return "Hello, World!"
 
 @app.get("/ntotal")
-def ntotal():
-    return discover.index.ntotal
+async def ntotal():
+    return await discover.get_embedding_count()
 
+# Every search takes optional filters: collection (collection symbol), parent (parent inscription id),
+# category (content category), min_height and max_height (genesis block height)
 @app.get("/search/{search_term}")
-async def search(search_term, n: int = 9):
-    response = await discover.get_text_to_inscription_numbers(model, search_term, min(n, 50))
-    return response
+async def search(search_term, n: int = 9, collection: Optional[str] = None, parent: Optional[str] = None,
+                 category: Optional[str] = None, min_height: Optional[int] = None, max_height: Optional[int] = None):
+    filters = search_filters(collection, parent, category, min_height, max_height)
+    return await discover.get_text_to_inscription_numbers(model, search_term, min(n, 50), filters)
 
 @app.post("/search_by_image")
-async def search_by_image(request: Request, n: int = 9):
+async def search_by_image(request: Request, n: int = 9, collection: Optional[str] = None, parent: Optional[str] = None,
+                          category: Optional[str] = None, min_height: Optional[int] = None, max_height: Optional[int] = None):
     image_binary = await request.body()
-    response = await discover.get_image_to_inscription_numbers(model, image_binary, min(n, 50))
-    return response
+    filters = search_filters(collection, parent, category, min_height, max_height)
+    return await discover.get_image_to_inscription_numbers(model, image_binary, min(n, 50), filters)
 
 @app.get("/similar/{sha256}")
-async def similar(sha256, n: int = 9):
-    response = await discover.get_similar_images(model, sha256, min(n, 50))
-    return response
+async def similar(sha256, n: int = 9, collection: Optional[str] = None, parent: Optional[str] = None,
+                  category: Optional[str] = None, min_height: Optional[int] = None, max_height: Optional[int] = None):
+    filters = search_filters(collection, parent, category, min_height, max_height)
+    return await discover.get_similar_images(model, sha256, min(n, 50), filters)
 
 @app.get("/get_class/{dbclass}")
-async def get_class(dbclass, n: int = 9):
-    response = await discover.get_dbclass_to_inscription_numbers(dbclass, n)
-    return response
+async def get_class(dbclass: int, n: int = 9):
+    return await discover.get_dbclass_to_inscription_numbers(dbclass, n)
 
 if __name__ == "__main__":
     print("main hit")

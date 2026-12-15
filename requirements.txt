@@ -1,6 +1,8 @@
 sentence_transformers
 Pillow>=11.3.0
+# Only needed by migrate_faiss.py, to copy the old faiss index into Postgres
 faiss-cpu
+pgvector
 PyYAML
 torch
 scikit-learn
