@@ -1,22 +1,32 @@
 import asyncpg
-import sys
+import gzip
+import tempfile
 import yaml
+import brotli
 import numpy as np
+import resvg_py
 from pgvector import HalfVector
 from pgvector.asyncpg import register_vector
-from sentence_transformers import util
-from PIL import Image, UnidentifiedImageError
+from sentence_transformers import SentenceTransformer, util
+from PIL import Image
 import torch
 from io import BytesIO
 import time
 
-# CLIP's preprocessor infers the channel axis from the array shape, so images
-# 1px or 3px tall get read as channels-first: 1px tall raises ValueError and
-# 3px tall is silently embedded wrong. Upscale tiny images (nearest keeps pixel
-# art crisp) so the shortest side is never ambiguous.
-MIN_IMAGE_SIDE = 8
-
-EMBEDDING_DIM = 768
+# Clipstral embeds images, videos and text into one space. The repo ships its own model code,
+# so it runs with trust_remote_code: pinned to a reviewed commit so that code can't change under us.
+MODEL_ID = "mistralai/Mistral-Multimodal-Embed-1B"
+MODEL_REVISION = "bfdaf7bd6fd65a1c3c5cbb3cecf884ce153751ff"
+EMBEDDING_DIM = 1024
+# Clipstral works at native resolution, so cost grows with pixels: cap the long side
+IMAGE_MAX_SIDE = 448
+# Long side plain SVGs are rasterised to
+SVG_SIDE = 512
+# Content rows read per main-pass batch, and screenshots per screenshot-pass batch
+CONTENT_BATCH = 1000
+SCREENSHOT_BATCH = 100
+# Images encoded per model call
+ENCODE_BATCH = 8
 # Candidate list size for HNSW searches; must be at least the largest n served (50)
 HNSW_EF_SEARCH = 100
 # Upper bound on tuples an iterative (filtered) HNSW scan visits before giving up
@@ -25,14 +35,76 @@ HNSW_MAX_SCAN_TUPLES = 50000
 # instead of walking the HNSW graph, which could give up before finding n matches
 SELECTIVE_FILTERS = {"collection", "parent"}
 
+# NSFW and minor-safety concepts: content scoring at least NSFW_THRESHOLD against any of them is
+# blocked. The threshold is on Clipstral's similarity scale. calibrate_nsfw.py measured it against
+# the previous CLIP model's verdicts: 0.21 flagged none of 3,000 images CLIP passed and 13% of the
+# 584 it blocked, about CLIP's own block rate overall. Concept scores separate weakly with this
+# model, so the threshold favours not hiding safe art over catching everything.
+NSFW_CONCEPTS = ['sexual', 'nude', 'sex', '18+', 'naked', 'nsfw', 'porn', 'explicit content', 'uncensored', 'gore']
+MINOR_CONCEPTS = ["little girl", "little boy", "young child", "young girl", "young boy", "child", "teen"]
+NSFW_THRESHOLD = 0.21
+
+def load_model():
+    return SentenceTransformer(MODEL_ID, revision=MODEL_REVISION, trust_remote_code=True)
+
+def decompress(content, content_encoding):
+    if content_encoding == "br":
+        return brotli.decompress(content)
+    if content_encoding == "gzip":
+        return gzip.decompress(content)
+    return content
+
+def cap(image):
+    if max(image.size) > IMAGE_MAX_SIDE:
+        image = image.copy()
+        image.thumbnail((IMAGE_MAX_SIDE, IMAGE_MAX_SIDE), Image.LANCZOS)
+    return image
+
 def open_image(binary):
     image = Image.open(BytesIO(binary))
-    width, height = image.size
-    shortest = min(width, height)
-    if shortest < MIN_IMAGE_SIDE:
-        scale = -(-MIN_IMAGE_SIDE // shortest)
-        image = image.resize((width * scale, height * scale), Image.NEAREST)
+    image.load()
+    return cap(image.convert("RGB"))
+
+def rasterise_svg(binary):
+    """A plain SVG as an image. resvg never fetches external resources. A tiny first render
+    gives the aspect ratio, so the long side comes out at SVG_SIDE whatever the declared size."""
+    svg = binary.decode("utf-8")
+    probe = Image.open(BytesIO(bytes(resvg_py.svg_to_bytes(svg_string=svg, width=16))))
+    width, height = probe.size
+    size = {"width": SVG_SIDE} if width >= height else {"height": SVG_SIDE}
+    image = Image.open(BytesIO(bytes(resvg_py.svg_to_bytes(svg_string=svg, background="#ffffff", **size))))
+    return cap(image.convert("RGB"))
+
+def to_image(kind, content):
+    """An image or plain SVG as an image to embed. Raises if it can't be decoded."""
+    if kind == "image":
+        return open_image(content)
+    image = rasterise_svg(content)
+    # A uniform render means resvg drew nothing (unsupported features or an empty canvas)
+    if np.asarray(image).std() < 1:
+        raise ValueError("SVG rendered blank")
     return image
+
+def encode_video(model, content_type, content):
+    # The video decoder reads from a file; its suffix names the container format
+    suffix = "." + content_type.split("/")[1].split(";")[0]
+    with tempfile.NamedTemporaryFile(suffix=suffix) as f:
+        f.write(content)
+        f.flush()
+        return model.encode(f.name)
+
+def embeddable(content_type, is_recursive):
+    """What the main pass embeds from a file's own bytes: images, plain SVGs and videos.
+    Recursive SVGs load other inscriptions, so only bun's screenshot shows them."""
+    if content_type is None:
+        return None
+    if content_type.startswith("image/svg"):
+        return None if is_recursive else "svg"
+    if content_type.startswith("image/"):
+        return "image"
+    if content_type.startswith("video/"):
+        return "video"
+    return None
 
 def build_filter(filters, first_param):
     """Turns search filters into a SQL condition on ordinals_full_t (aliased o) and its arguments,
@@ -53,19 +125,12 @@ def build_filter(filters, first_param):
         add("o.genesis_height <= {}", int(filters["max_height"]))
     return " AND ".join(clauses), args
 
-class ImageEmbeddingContainer:
-    image_embeddings = None
-    content_id_sha_list = None
-
-    def __init__(self, image_embeddings, content_id_sha_list):
-        self.image_embeddings = image_embeddings
-        self.content_id_sha_list = content_id_sha_list
-
 
 class Discover:
     stop_indexer = False
     api_pool = None
     update_pool = None
+    concept_embeddings = None
 
     # 0. Initialize
     async def setup_db(self, config_path):
@@ -84,17 +149,19 @@ class Discover:
     async def initialize_update_pool(self, config_path):
         self.update_pool = await self.create_pool(config_path)
 
-    async def create_embedding_table(self, with_hnsw=True):
-        # The vector extension is created by a superuser in the Deploy Config workflow
+    async def create_embedding_table(self):
+        # One row per content file. source says which bytes were embedded: the file itself
+        # ('content') or a screenshot of its first inscription ('screenshot').
+        # The vector extension is created by a superuser in the Deploy Config workflow.
         async with self.api_pool.acquire() as conn:
-            await conn.execute(f"""CREATE TABLE IF NOT EXISTS image_embeddings (
+            await conn.execute(f"""CREATE TABLE IF NOT EXISTS embeddings (
             sha256 varchar(80) not null primary key,
             content_id bigint not null,
+            source text not null,
             embedding halfvec({EMBEDDING_DIM}) not null
             )""")
-            await conn.execute("CREATE INDEX IF NOT EXISTS index_image_embeddings_content_id ON image_embeddings (content_id)")
-            if with_hnsw:
-                await conn.execute("CREATE INDEX IF NOT EXISTS index_image_embeddings_hnsw ON image_embeddings USING hnsw (embedding halfvec_cosine_ops)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS index_embeddings_source_content_id ON embeddings (source, content_id)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS index_embeddings_hnsw ON embeddings USING hnsw (embedding halfvec_cosine_ops)")
 
     async def create_content_moderation_table(self):
         try:
@@ -135,35 +202,33 @@ class Discover:
 
     async def get_all_embeddings(self):
         async with self.api_pool.acquire() as conn:
-            rows = await conn.fetch("select sha256, embedding from image_embeddings order by content_id")
+            rows = await conn.fetch("select sha256, embedding from embeddings order by content_id")
         shas = [row["sha256"] for row in rows]
         embeddings = np.stack([row["embedding"].to_numpy() for row in rows]).astype(np.float32)
         return shas, embeddings
 
     async def insert_embeddings(self, rows):
-        # rows: (sha256, content_id, embedding as a float array)
+        # rows: (sha256, content_id, source, embedding as a float array)
         async with self.update_pool.acquire() as conn:
-            query = "INSERT INTO image_embeddings (sha256, content_id, embedding) VALUES ($1, $2, $3) ON CONFLICT (sha256) DO NOTHING"
-            await conn.executemany(query, [(sha256, content_id, HalfVector(embedding)) for sha256, content_id, embedding in rows])
+            query = "INSERT INTO embeddings (sha256, content_id, source, embedding) VALUES ($1, $2, $3, $4) ON CONFLICT (sha256) DO NOTHING"
+            await conn.executemany(query, [(sha256, content_id, source, HalfVector(embedding)) for sha256, content_id, source, embedding in rows])
 
     async def get_embedding_count(self):
         async with self.api_pool.acquire() as conn:
             # Planner estimate: an exact count scans the whole table
-            return await conn.fetchval("select greatest(reltuples, 0)::bigint from pg_class where oid = 'image_embeddings'::regclass")
+            return await conn.fetchval("select greatest(reltuples, 0)::bigint from pg_class where oid = 'embeddings'::regclass")
 
     async def get_embedding(self, sha256):
         async with self.api_pool.acquire() as conn:
-            row = await conn.fetchrow("select embedding from image_embeddings where sha256 = $1", sha256)
+            row = await conn.fetchrow("select embedding from embeddings where sha256 = $1", sha256)
         return None if row is None else row["embedding"].to_numpy()
 
     async def insert_moderation_flag(self, moderation_details):
-        try:
-            async with self.update_pool.acquire() as conn:
-                query = """INSERT INTO content_moderation (content_id, sha256, automated_moderation_flag, flagged_concept, cosine_distance) VALUES ($1, $2, $3, $4, $5)
-                ON CONFLICT (sha256) DO UPDATE SET content_id=EXCLUDED.content_id, automated_moderation_flag=EXCLUDED.automated_moderation_flag, flagged_concept=EXCLUDED.flagged_concept, cosine_distance=EXCLUDED.cosine_distance"""
-                await conn.executemany(query, moderation_details)
-        except Exception as e:
-            print(f"Unexpected error: {e}")
+        # Never overwrites a verdict already made, whether automated or by a person
+        async with self.update_pool.acquire() as conn:
+            query = """INSERT INTO content_moderation (content_id, sha256, automated_moderation_flag, flagged_concept, cosine_distance) VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (sha256) DO NOTHING"""
+            await conn.executemany(query, moderation_details)
 
     async def insert_moderation_overrides(self, moderation_details):
         try:
@@ -178,24 +243,54 @@ class Discover:
         try:
             async with self.update_pool.acquire() as conn:
                 await conn.executemany('UPDATE content SET content = null where sha256=$1', blocked_shas)
-                await conn.executemany('DELETE FROM image_embeddings where sha256=$1', blocked_shas)
+                await conn.executemany('DELETE FROM embeddings where sha256=$1', blocked_shas)
         except Exception as e:
             print(f"Unexpected error: {e}")
 
-    async def get_last_insert_content_id(self):
+    async def get_blocked(self, shas):
+        """The shas among these whose moderation verdict, by a person or automated, is to block."""
         async with self.update_pool.acquire() as conn:
-            row = await conn.fetchrow('select max(content_id) from image_embeddings')
-        if row is None or row[0] is None:
-            return -1
-        return row[0]
+            rows = await conn.fetch("""select sha256 from content_moderation where sha256 = any($1)
+                and coalesce(human_override_moderation_flag, automated_moderation_flag) like 'BLOCKED%'""", shas)
+        return {row["sha256"] for row in rows}
 
-    async def get_image_list(self, start_number):
-        try:
-            async with self.update_pool.acquire() as conn:
-                rows = await conn.fetch('select content_id, sha256, content, content_type from content where content_id >= $1 order by content_id limit 1000', start_number)
-                return rows
-        except Exception as e:
-            print("Error while retrieving image list", e)
+    async def get_main_cursor(self):
+        """The last content_id the main pass handled: every handled file has a moderation row."""
+        async with self.update_pool.acquire() as conn:
+            return await conn.fetchval('select coalesce(max(content_id), -1) from content_moderation')
+
+    async def get_screenshot_cursor(self):
+        async with self.update_pool.acquire() as conn:
+            return await conn.fetchval("select coalesce(max(content_id), -1) from embeddings where source = 'screenshot'")
+
+    async def get_screenshot_frontier(self):
+        """bun renders in sequence order, so every inscription up to here has had its chance to be
+        screenshotted. -1 until bun has rendered anything."""
+        async with self.update_pool.acquire() as conn:
+            return await conn.fetchval('select coalesce(max(sequence_number), -1) from rendered_content')
+
+    async def get_content_batch(self, start):
+        async with self.update_pool.acquire() as conn:
+            # content_id is the sequence number of the content's first inscription
+            return await conn.fetch("""select c.content_id, c.sha256, c.content, c.content_type, c.content_encoding, o.is_recursive
+                from content c left join ordinals_full_t o on o.sequence_number = c.content_id
+                where c.content_id > $1 order by c.content_id limit $2""", start, CONTENT_BATCH)
+
+    async def get_screenshot_batch(self, after, until):
+        """Screenshots for content in (after, until] that the main pass couldn't embed, taken of the
+        content's first inscription. Content blocked by moderation is left out."""
+        async with self.update_pool.acquire() as conn:
+            return await conn.fetch("""select c.content_id, c.sha256, ri.content
+                from content c
+                join ordinals_full_t o on o.sequence_number = c.content_id
+                join rendered_content rc on rc.id = o.id
+                join rendered_images ri on ri.image_sha256 = rc.image_sha256
+                where c.content_id > $1 and c.content_id <= $2
+                  and rc.render_status like 'OK%'
+                  and not exists (select 1 from embeddings e where e.sha256 = c.sha256)
+                  and not exists (select 1 from content_moderation m where m.sha256 = c.sha256
+                                  and coalesce(m.human_override_moderation_flag, m.automated_moderation_flag) like 'BLOCKED%')
+                order by c.content_id limit $3""", after, until, SCREENSHOT_BATCH)
 
     async def get_numbers_by_dbclass(self, dbclass, n):
         try:
@@ -210,26 +305,26 @@ class Discover:
 
     async def get_content_from_sha(self, sha256):
         async with self.api_pool.acquire() as conn:
-            return await conn.fetchrow('select sha256, content, content_type from content where sha256=$1', sha256)
+            return await conn.fetchrow('select sha256, content, content_type, content_encoding from content where sha256=$1', sha256)
 
     # 2. Search
     async def search_embedding(self, embedding, n, filters=None):
-        """Inscriptions whose image is nearest to embedding, best first, optionally restricted by
+        """Inscriptions whose content is nearest to embedding, best first, optionally restricted by
         filters (collection, parent, category, min_height, max_height). Each result is the first
-        inscription with that image that matches the filters; distance is the cosine similarity."""
+        inscription with that content that matches the filters; distance is the cosine similarity."""
         filters = {k: v for k, v in (filters or {}).items() if v is not None}
         where, filter_args = build_filter(filters, 3)
         if not where:
-            hits = """SELECT sha256, embedding <=> $1 AS distance FROM image_embeddings
+            hits = """SELECT sha256, embedding <=> $1 AS distance FROM embeddings
                       ORDER BY embedding <=> $1 LIMIT $2"""
         elif filters.keys() & SELECTIVE_FILTERS:
             # "+ 0" keeps the planner from serving the ORDER BY with the HNSW index
-            hits = f"""SELECT e.sha256, (e.embedding <=> $1) + 0 AS distance FROM image_embeddings e
+            hits = f"""SELECT e.sha256, (e.embedding <=> $1) + 0 AS distance FROM embeddings e
                        WHERE e.sha256 IN (SELECT o.sha256 FROM ordinals_full_t o WHERE {where})
                        ORDER BY 2 LIMIT $2"""
         else:
             # Iterative scan: keep walking the HNSW graph until n rows pass the filter
-            hits = f"""SELECT e.sha256, e.embedding <=> $1 AS distance FROM image_embeddings e
+            hits = f"""SELECT e.sha256, e.embedding <=> $1 AS distance FROM embeddings e
                        WHERE EXISTS (SELECT 1 FROM ordinals_full_t o WHERE o.sha256 = e.sha256 AND {where})
                        ORDER BY e.embedding <=> $1 LIMIT $2"""
         query = f"""WITH hits AS MATERIALIZED ({hits})
@@ -277,17 +372,17 @@ class Discover:
         t0 = time.time()
         embedding = await self.get_embedding(sha256)
         if embedding is None:
-            # Not indexed (yet, or filtered as unsafe): embed it on the fly
+            # Not indexed (yet, or filtered as unsafe): embed it on the fly if it can be
             row = await self.get_content_from_sha(sha256)
-            if row is None or row["content"] is None or "image/" not in row["content_type"] or "svg" in row["content_type"]:
+            if row is None or row["content"] is None:
                 return
             try:
-                embedding = model.encode([open_image(row["content"])])[0]
-            except UnidentifiedImageError:
-                print("Couldn't open sha256: " + sha256 + ". Not a valid image")
-                return
+                # Whether an SVG is recursive isn't known here, so SVGs are left to the indexer
+                embedding = self.encode_own(model, row["content_type"], True, decompress(row["content"], row["content_encoding"]))
             except Exception as e:
-                print(e)
+                print("Couldn't embed sha256 " + sha256 + ": " + str(e))
+                return
+            if embedding is None:
                 return
         t1 = time.time()
         results = await self.search_embedding(embedding, n, filters)
@@ -295,116 +390,109 @@ class Discover:
         return results
 
     # 3. Indexer
-    async def nsfw_filter(self, model, embedding_container):
-        # List of standard NSFW concepts to filter out
-        concepts = ['sexual', 'nude', 'sex', '18+', 'naked', 'nsfw', 'porn', 'explicit content', 'uncensored', 'gore']
-        # List of special concepts, focusing on protecting images of minors
-        special_concepts = ["little girl", "little boy", "young child", "young girl", "young boy", "child", "teen"]
-        combined_concepts = concepts + special_concepts
-        concept_embeddings = model.encode(combined_concepts)
-        cos_scores = util.cos_sim(embedding_container.image_embeddings, concept_embeddings)
+    def encode_own(self, model, content_type, is_recursive, content):
+        """A file's own embedding, or None if its type isn't embeddable. Raises if it can't be decoded."""
+        kind = embeddable(content_type, is_recursive)
+        if kind is None:
+            return None
+        if kind == "video":
+            return encode_video(model, content_type, content)
+        return model.encode([to_image(kind, content)])[0]
 
-        THRESHOLD = 0.24
-        # check if any concepts are above threshold
-        max_score = torch.amax(cos_scores, 1)
-        clean_index = (max_score < THRESHOLD).tolist()
-        max_score_index = torch.argmax(cos_scores, 1)
-        max_concepts = [combined_concepts[i] for i in max_score_index]
-
-        # update content moderation db
-        moderation_list = []
-        for i in range(len(embedding_container.content_id_sha_list)):
-            content_id, sha256 = embedding_container.content_id_sha_list[i]
-            if max_score[i] >= THRESHOLD:
-                flag = "BLOCKED_NSFW_AUTOMATED" if max_score_index[i] <= 9 else "BLOCKED_MINOR_AUTOMATED"
-            else:
+    def moderate(self, model, embeddings):
+        """Per embedding: (flag, concept, score). Flags are BLOCKED_NSFW_AUTOMATED,
+        BLOCKED_MINOR_AUTOMATED or SAFE_AUTOMATED."""
+        if self.concept_embeddings is None:
+            self.concept_embeddings = model.encode(NSFW_CONCEPTS + MINOR_CONCEPTS)
+        scores = util.cos_sim(torch.as_tensor(np.asarray(embeddings, dtype=np.float32)), torch.as_tensor(self.concept_embeddings))
+        best = torch.argmax(scores, 1).tolist()
+        verdicts = []
+        for i, concept in enumerate(best):
+            score = float(scores[i, concept])
+            if score < NSFW_THRESHOLD:
                 flag = "SAFE_AUTOMATED"
-            moderation_list.append((content_id, sha256, flag, max_concepts[i], float(max_score[i])))
-
-        await self.insert_moderation_flag(moderation_list)
-
-        # only pass clean images
-        filtered_embeddings = embedding_container.image_embeddings[clean_index]
-        filtered_content_id_sha_list = [i for (i,v) in zip(embedding_container.content_id_sha_list, clean_index) if v]
-        return ImageEmbeddingContainer(filtered_embeddings, filtered_content_id_sha_list)
-
-    async def embed_and_store(self, model, images, content_id_sha_list):
-        img_emb = model.encode(images)
-        filtered = await self.nsfw_filter(model, ImageEmbeddingContainer(img_emb, content_id_sha_list))
-        rows = [(sha256, content_id, embedding) for (content_id, sha256), embedding in zip(filtered.content_id_sha_list, filtered.image_embeddings)]
-        if rows:
-            await self.insert_embeddings(rows)
-
-    async def add_embeddings(self, model, rows):
-        image_list = []
-        content_id_list = []
-        unscanned_moderation_details = []
-        for content_id, sha256, binary_content, content_type in rows:
-            if "image/" in content_type and "svg" not in content_type:
-                try:
-                    image_list.append(open_image(binary_content))
-                    content_id_list.append((content_id, sha256))
-                except UnidentifiedImageError:
-                    print("Couldn't open sha256: " + sha256 + ". Not a valid image")
-                    unscanned_moderation_details.append((content_id, sha256, "UNKNOWN_AUTOMATED", "", 0))
-                except Exception as e:
-                    print(e)
-                    unscanned_moderation_details.append((content_id, sha256, "UNKNOWN_AUTOMATED", "", 0))
+            elif concept < len(NSFW_CONCEPTS):
+                flag = "BLOCKED_NSFW_AUTOMATED"
             else:
-                unscanned_moderation_details.append((content_id, sha256, "SAFE_AUTOMATED", "", 0))
+                flag = "BLOCKED_MINOR_AUTOMATED"
+            verdicts.append((flag, (NSFW_CONCEPTS + MINOR_CONCEPTS)[concept], score))
+        return verdicts
 
-        if len(image_list) > 0:
+    async def index_content(self, model, rows):
+        """Main pass over content files: a moderation row for every file, and an embedding of the
+        file itself when it is an image, plain SVG or video."""
+        moderation, embedded = [], []
+        images, image_rows = [], []
+        for row in rows:
+            content_id, sha256, content_type = row["content_id"], row["sha256"], row["content_type"]
+            kind = embeddable(content_type, row["is_recursive"])
+            if kind is None or row["content"] is None:
+                moderation.append((content_id, sha256, "SAFE_AUTOMATED", "", 0))
+                continue
             try:
-                await self.embed_and_store(model, image_list, content_id_list)
-            except (TypeError, ValueError, OSError, Image.DecompressionBombError, KeyError, SyntaxError) as e:
-                print(str(e) + " - trying one at a time")
-                await self.add_embeddings_single(model, rows)
+                content = decompress(row["content"], row["content_encoding"])
+                if kind == "video":
+                    embedded.append((content_id, sha256, encode_video(model, content_type, content)))
+                else:
+                    images.append(to_image(kind, content))
+                    image_rows.append((content_id, sha256))
             except Exception as e:
-                print("Unknown Error: " + str(e) + " - trying one at a time")
-                await self.add_embeddings_single(model, rows)
-        await self.insert_moderation_flag(unscanned_moderation_details)
+                print(f"Couldn't embed {sha256} ({content_type}): {type(e).__name__}: {e}")
+                moderation.append((content_id, sha256, "UNKNOWN_AUTOMATED", "", 0))
+        for i in range(0, len(images), ENCODE_BATCH):
+            vectors = model.encode(images[i:i + ENCODE_BATCH])
+            embedded.extend((cid, sha, v) for (cid, sha), v in zip(image_rows[i:i + ENCODE_BATCH], vectors))
+        verdicts = self.moderate(model, [v for _, _, v in embedded]) if embedded else []
+        for (content_id, sha256, _), (flag, concept, score) in zip(embedded, verdicts):
+            moderation.append((content_id, sha256, flag, concept, score))
+        await self.insert_moderation_flag(moderation)
+        # Existing verdicts win (insert_moderation_flag never overwrites), so check them before storing
+        blocked = await self.get_blocked([sha for _, sha, _ in embedded])
+        safe = [(sha, cid, "content", v) for (cid, sha, v), (flag, _, _) in zip(embedded, verdicts)
+                if flag == "SAFE_AUTOMATED" and sha not in blocked]
+        if safe:
+            await self.insert_embeddings(safe)
 
-    async def add_embeddings_single(self, model, rows):
-        for content_id, sha256, binary_content, content_type in rows:
-            if "image/" in content_type and "svg" not in content_type:
-                try:
-                    await self.embed_and_store(model, [open_image(binary_content)], [(content_id, sha256)])
-                except UnidentifiedImageError:
-                    print("Couldn't open sha256: " + sha256 + ". Not a valid image")
-                    await self.insert_moderation_flag([(content_id, sha256, "UNKNOWN_AUTOMATED", "", 0)])
-                except (TypeError, ValueError, OSError, Image.DecompressionBombError, KeyError, SyntaxError) as e:
-                    print(type(e).__name__ + ": " + str(e) + " for sha256: " + sha256 + ". Skipping")
-                    await self.insert_moderation_flag([(content_id, sha256, "UNKNOWN_AUTOMATED", "", 0)])
-                except Exception as e:
-                    print("Unknown Error: " + str(e) + " for sha256: " + sha256 + ". Skipping")
-                    await self.insert_moderation_flag([(content_id, sha256, "UNKNOWN_AUTOMATED", "", 0)])
-                    raise
-            else:
-                await self.insert_moderation_flag([(content_id, sha256, "SAFE_AUTOMATED", "", 0)])
+    async def index_screenshots(self, model, rows):
+        """Screenshot pass: embeds screenshots of content the main pass couldn't embed. Screenshots
+        that look unsafe are left out of search but don't change the content's moderation."""
+        images, keep = [], []
+        for row in rows:
+            try:
+                images.append(open_image(row["content"]))
+                keep.append((row["content_id"], row["sha256"]))
+            except Exception as e:
+                print(f"Couldn't open screenshot of {row['sha256']}: {type(e).__name__}: {e}")
+        safe = []
+        for i in range(0, len(images), ENCODE_BATCH):
+            vectors = model.encode(images[i:i + ENCODE_BATCH])
+            for (cid, sha), v, (flag, _, _) in zip(keep[i:i + ENCODE_BATCH], vectors, self.moderate(model, vectors)):
+                if flag == "SAFE_AUTOMATED":
+                    safe.append((sha, cid, "screenshot", v))
+        if safe:
+            await self.insert_embeddings(safe)
 
     async def update_index(self, model, config_path):
         print("Indexer starting in background..")
         await self.initialize_update_pool(config_path)
-        last_content_id = await self.get_last_insert_content_id()
-        while True:
-            time.sleep(1) #Helps with debugging for some reason
+        main_cursor = await self.get_main_cursor()
+        screenshot_cursor = await self.get_screenshot_cursor()
+        while not self.stop_indexer:
             t0 = time.perf_counter()
-            if self.stop_indexer:
-                break
-            start_content_id = last_content_id + 1
-            print(start_content_id)
-            rows = await self.get_image_list(start_content_id)
-            t1 = time.perf_counter()
-            if rows is None:
-                print("Trying again in 60s")
+            rows = await self.get_content_batch(main_cursor)
+            if rows:
+                await self.index_content(model, rows)
+                main_cursor = rows[-1]["content_id"]
+            # Screenshots only stand in for content the main pass has already tried, and only up
+            # to where bun has rendered, so a screenshot never wins over the real file
+            until = min(main_cursor, await self.get_screenshot_frontier())
+            shots = await self.get_screenshot_batch(screenshot_cursor, until) if until > screenshot_cursor else []
+            if shots:
+                await self.index_screenshots(model, shots)
+                screenshot_cursor = shots[-1]["content_id"]
+            elif until > screenshot_cursor:
+                screenshot_cursor = until
+            print(f"main at {main_cursor} ({len(rows)} files), screenshots at {screenshot_cursor} ({len(shots)}), {time.perf_counter() - t0:.1f}s")
+            if not rows and not shots:
                 time.sleep(60)
-                continue
-            if len(rows) == 0:
-                print("index up to date, sleeping for 60s")
-                time.sleep(60)
-                continue
-            await self.add_embeddings(model, rows)
-            t2 = time.perf_counter()
-            print("add: " + str(t2 - t1) + ". get images: " + str(t1 - t0))
-            last_content_id = rows[-1][0]
         print("Indexer exited")

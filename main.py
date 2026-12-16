@@ -1,9 +1,9 @@
 import os
 import asyncio
 from typing import Optional
-from sentence_transformers import SentenceTransformer
+
 import threading
-from discover import Discover
+from discover import Discover, load_model
 from fastapi import FastAPI, Request
 import uvicorn
 from contextlib import asynccontextmanager
@@ -13,7 +13,7 @@ config_path = os.getenv("DISCOVER_CONFIG_PATH")
 if config_path is None:
     config_path = "ord.yaml"
 discover = Discover()
-model = SentenceTransformer('clip-ViT-L-14')
+model = load_model()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):

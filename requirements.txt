@@ -1,12 +1,19 @@
+# CPU builds of torch, torchvision and torchcodec: the servers have no GPU
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+torchvision
+torchcodec
 sentence_transformers
 Pillow>=11.3.0
-# Only needed by migrate_faiss.py, to copy the old faiss index into Postgres
-faiss-cpu
+# Clipstral's image preprocessing resizes with OpenCV
+opencv-python-headless
+# Rasterises plain SVG inscriptions, without fetching external resources
+resvg_py
+# Decompresses brotli-encoded inscriptions
+brotli
 pgvector
 PyYAML
-torch
 scikit-learn
 asyncpg
-asyncio
 fastapi
 uvicorn
