@@ -1,5 +1,5 @@
 import asyncpg
-import gzip
+import zlib
 import tempfile
 import yaml
 import brotli
@@ -44,15 +44,28 @@ NSFW_CONCEPTS = ['sexual', 'nude', 'sex', '18+', 'naked', 'nsfw', 'porn', 'expli
 MINOR_CONCEPTS = ["little girl", "little boy", "young child", "young girl", "young boy", "child", "teen"]
 NSFW_THRESHOLD = 0.21
 
+# Largest decompressed content read. The largest inscription is about 4 MB and code compresses
+# around 4-6x, so this covers real content, while a zip bomb stops here.
+MAX_DECOMPRESSED = 32 * 1024 * 1024
+# The image equivalent: a small file can declare an enormous pixel count. Pillow raises past twice
+# this, about 7,000 x 7,000; inscriptions are far smaller.
+Image.MAX_IMAGE_PIXELS = 25_000_000
+
 def load_model():
     return SentenceTransformer(MODEL_ID, revision=MODEL_REVISION, trust_remote_code=True)
 
 def decompress(content, content_encoding):
+    """Decompresses brotli or gzip content, reading at most MAX_DECOMPRESSED bytes: a few
+    compressed kilobytes can expand to gigabytes (a zip bomb). Raises past the limit."""
     if content_encoding == "br":
-        return brotli.decompress(content)
-    if content_encoding == "gzip":
-        return gzip.decompress(content)
-    return content
+        out = brotli.Decompressor().process(content, output_buffer_limit=MAX_DECOMPRESSED + 1)
+    elif content_encoding == "gzip":
+        out = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(content, MAX_DECOMPRESSED + 1)
+    else:
+        return content
+    if len(out) > MAX_DECOMPRESSED:
+        raise ValueError(f"decompresses past {MAX_DECOMPRESSED} bytes")
+    return out
 
 def cap(image):
     if max(image.size) > IMAGE_MAX_SIDE:
