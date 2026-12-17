@@ -90,11 +90,12 @@ def clap(model_id):
         for wave in waves:
             inputs = processor(audio=[wave], sampling_rate=RATE, return_tensors="pt")
             with torch.no_grad():
-                out.append(model.get_audio_features(**inputs)[0].numpy())
+                # transformers 5 returns an output object; pooler_output is the projected embedding
+                out.append(model.get_audio_features(**inputs).pooler_output[0].numpy())
         return np.stack(out)
     def text(queries):
         with torch.no_grad():
-            return model.get_text_features(**processor(text=queries, padding=True, return_tensors="pt")).numpy()
+            return model.get_text_features(**processor(text=queries, padding=True, return_tensors="pt")).pooler_output.numpy()
     return audio, text
 
 
