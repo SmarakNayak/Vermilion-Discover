@@ -1,0 +1,58 @@
+# Search modalities: each has its own model, its own embeddings table, and says which content it
+# embeds and how. The passes in discover.py are written once and run every modality the same way.
+import numpy as np
+from sentence_transformers import SentenceTransformer
+
+from media import decompress, open_image, to_image, video_file
+
+
+class Visual:
+    """What inscriptions look like: images, plain SVGs and videos, and bun's screenshots of HTML
+    and recursive SVGs. Clipstral embeds them and text queries into one 1024-dimension space."""
+    name = "visual"
+    dim = 1024
+    # The repo ships its own model code, so it runs with trust_remote_code: pinned to a reviewed
+    # commit so that code can't change under us
+    model_id = "mistralai/Mistral-Multimodal-Embed-1B"
+    model_revision = "bfdaf7bd6fd65a1c3c5cbb3cecf884ce153751ff"
+    # Content embedded from its own bytes, as SQL over content c and its first inscription o.
+    # Recursive SVGs load other inscriptions, so only bun's screenshot shows them.
+    content_filter = """(c.content_type like 'video/%'
+        or (c.content_type like 'image/%' and (c.content_type not like 'image/svg%' or o.is_recursive is not true)))"""
+    # Content it couldn't embed falls back to the screenshot of its first inscription
+    screenshots = True
+    batch = 8
+
+    def __init__(self):
+        self.model = SentenceTransformer(self.model_id, revision=self.model_revision, trust_remote_code=True)
+
+    def embed_rows(self, rows):
+        """(embedded, failed) for content rows: embedded is [(row, vector)], failed is [(row, error)]."""
+        embedded, failed, images, image_rows = [], [], [], []
+        for row in rows:
+            try:
+                content = decompress(row["content"], row["content_encoding"])
+                if row["content_type"].startswith("video/"):
+                    with video_file(row["content_type"], content) as f:
+                        embedded.append((row, self.model.encode(f.name)))
+                else:
+                    kind = "svg" if row["content_type"].startswith("image/svg") else "image"
+                    images.append(to_image(kind, content))
+                    image_rows.append(row)
+            except Exception as e:
+                failed.append((row, e))
+        embedded.extend(zip(image_rows, self.embed_images(images)))
+        return embedded, failed
+
+    def embed_images(self, images):
+        out = [self.model.encode(images[i:i + self.batch]) for i in range(0, len(images), self.batch)]
+        return np.concatenate(out) if out else np.empty((0, self.dim), dtype=np.float32)
+
+    def embed_query(self, text):
+        return self.model.encode([text])[0]
+
+    def embed_uploaded_image(self, binary):
+        return self.embed_images([open_image(binary)])[0]
+
+
+MODALITIES = [Visual]

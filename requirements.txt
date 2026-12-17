@@ -4,6 +4,8 @@ torch
 torchvision
 torchcodec
 sentence_transformers
+# The NSFW classifier used for moderation is a timm model
+timm
 Pillow>=11.3.0
 # Clipstral's image preprocessing resizes with OpenCV
 opencv-python-headless

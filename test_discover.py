@@ -6,7 +6,7 @@ from io import BytesIO
 import brotli
 from PIL import Image
 
-from discover import MAX_DECOMPRESSED, decompress, open_image
+from media import MAX_DECOMPRESSED, decompress, open_image
 
 
 class DecompressTest(unittest.TestCase):
