@@ -1,4 +1,4 @@
-# Reading inscription content: decompression, images, SVGs and videos.
+# Reading inscription content: decompression, images, SVGs, videos and audio.
 import tempfile
 import zlib
 from io import BytesIO
@@ -6,7 +6,9 @@ from io import BytesIO
 import brotli
 import numpy as np
 import resvg_py
+import soundfile
 from PIL import Image
+from torchcodec.decoders import AudioDecoder
 
 # Largest decompressed content read. The largest inscription is about 4 MB and code compresses
 # around 4-6x, so this covers real content, while a zip bomb stops here.
@@ -18,6 +20,10 @@ Image.MAX_IMAGE_PIXELS = 25_000_000
 IMAGE_MAX_SIDE = 448
 # Long side plain SVGs are rasterised to
 SVG_SIDE = 512
+# Audio is decoded to what WeMM embeds: mono at 16 kHz, up to its own 360-second limit, which
+# also bounds the decoded size
+AUDIO_RATE = 16000
+AUDIO_MAX_SECONDS = 360
 
 
 def decompress(content, content_encoding):
@@ -75,5 +81,18 @@ def video_file(content_type, content):
     suffix = "." + content_type.split("/")[1].split(";")[0]
     f = tempfile.NamedTemporaryFile(suffix=suffix)
     f.write(content)
+    f.flush()
+    return f
+
+
+def audio_file(content):
+    """A temporary 16 kHz mono WAV file holding audio content, up to AUDIO_MAX_SECONDS. Raises if
+    the audio can't be decoded or is empty. Use it as a context manager."""
+    decoder = AudioDecoder(content, sample_rate=AUDIO_RATE, num_channels=1)
+    wave = decoder.get_samples_played_in_range(0, AUDIO_MAX_SECONDS).data[0].numpy()
+    if not wave.size:
+        raise ValueError("audio decoded empty")
+    f = tempfile.NamedTemporaryFile(suffix=".wav")
+    soundfile.write(f, wave, AUDIO_RATE, format="WAV")
     f.flush()
     return f

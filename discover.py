@@ -92,7 +92,8 @@ class Discover:
                     content_id bigint not null,
                     source text not null,
                     embedding halfvec({modality.dim}) not null)""")
-                await conn.execute(f"CREATE INDEX IF NOT EXISTS index_{table(modality)}_hnsw ON {table(modality)} USING hnsw (embedding halfvec_cosine_ops)")
+                if modality.hnsw:
+                    await conn.execute(f"CREATE INDEX IF NOT EXISTS index_{table(modality)}_hnsw ON {table(modality)} USING hnsw (embedding halfvec_cosine_ops)")
 
     async def create_dbscan_table(self):
         async with self.api_pool.acquire() as conn:
@@ -277,15 +278,16 @@ class Discover:
 
     async def similar(self, modality, sha256, n, filters=None):
         """Inscriptions whose content is like a content file's. A file not embedded yet is embedded
-        on the fly when the modality accepts it; SVGs are left to the indexer, since whether one is
-        recursive isn't known here."""
+        on the fly when the modality accepts it and it isn't blocked."""
         async with self.api_pool.acquire() as conn:
             row = await conn.fetchrow(f"select embedding from {table(modality)} where sha256 = $1", sha256)
             if row is not None:
                 return await self.search(modality, row["embedding"].to_numpy(), n, filters)
-            content = await conn.fetchrow("""select c.content_id, c.sha256, c.content, c.content_type, c.content_encoding
-                from content c where c.sha256 = $1 and c.content is not null
-                  and (c.content_type like 'video/%' or (c.content_type like 'image/%' and c.content_type not like 'image/svg%'))""", sha256)
+            content = await conn.fetchrow(f"""select c.content_id, c.sha256, c.content, c.content_type, c.content_encoding
+                from content c left join ordinals_full_t o on o.sequence_number = c.content_id
+                left join content_moderation m on m.sha256 = c.sha256
+                where c.sha256 = $1 and c.content is not null
+                  and {modality.content_filter} and not coalesce({BLOCKED}, false)""", sha256)
         if content is None:
             return []
         embedded, _ = modality.embed_rows([content])

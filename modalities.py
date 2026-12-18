@@ -1,9 +1,10 @@
 # Search modalities: each has its own model, its own embeddings table, and says which content it
 # embeds and how. The passes in discover.py are written once and run every modality the same way.
 import numpy as np
+import torch
 from sentence_transformers import SentenceTransformer
 
-from media import decompress, open_image, to_image, video_file
+from media import audio_file, decompress, open_image, to_image, video_file
 
 
 class Visual:
@@ -21,6 +22,8 @@ class Visual:
         or (c.content_type like 'image/%' and (c.content_type not like 'image/svg%' or o.is_recursive is not true)))"""
     # Content it couldn't embed falls back to the screenshot of its first inscription
     screenshots = True
+    # Searched through an HNSW index
+    hnsw = True
     batch = 8
 
     def __init__(self):
@@ -55,4 +58,42 @@ class Visual:
         return self.embed_images([open_image(binary)])[0]
 
 
-MODALITIES = [Visual]
+class Audio:
+    """What inscriptions sound like: recorded audio files. WeMM-Omni-9B embeds them and text queries
+    into one 4,096-dimension space; it understands speech as well as music and sound."""
+    name = "audio"
+    dim = 4096
+    # The repo ships its own model code, so it runs with trust_remote_code: pinned to a reviewed
+    # commit so that code can't change under us
+    model_id = "tencent/WeMM-Embedding-Omni-9B"
+    model_revision = "933e6effc473c65757727bc549102b4d4a275a27"
+    # Formats that hold recorded sound; MIDI and tracker formats describe notes instead
+    content_filter = """split_part(c.content_type, ';', 1) in
+        ('audio/mpeg', 'audio/ogg', 'audio/opus', 'audio/wav', 'audio/x-wav', 'audio/flac',
+         'audio/x-m4a', 'audio/mp4', 'audio/aac', 'audio/webm')"""
+    screenshots = False
+    # pgvector indexes at most 4,000 dimensions. There are only about 1,500 audio files, so an
+    # exact scan is fast anyway.
+    hnsw = False
+
+    def __init__(self):
+        # bf16 halves its memory, to about 18 GB
+        self.model = SentenceTransformer(self.model_id, revision=self.model_revision, trust_remote_code=True,
+                                         model_kwargs={"dtype": torch.bfloat16})
+
+    def embed_rows(self, rows):
+        """(embedded, failed) for content rows: embedded is [(row, vector)], failed is [(row, error)]."""
+        embedded, failed = [], []
+        for row in rows:
+            try:
+                with audio_file(decompress(row["content"], row["content_encoding"])) as f:
+                    embedded.append((row, self.model.encode_document([{"audio": f.name}])[0]))
+            except Exception as e:
+                failed.append((row, e))
+        return embedded, failed
+
+    def embed_query(self, text):
+        return self.model.encode_query([text])[0]
+
+
+MODALITIES = [Visual, Audio]
