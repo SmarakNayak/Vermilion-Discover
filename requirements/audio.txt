@@ -1,0 +1,6 @@
+-r base.txt
+# WeMM-Omni-9B's model code requires exactly this version
+transformers==5.11.0
+# WeMM-Omni-9B's model code imports these
+qwen-vl-utils
+requests

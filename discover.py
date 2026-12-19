@@ -74,7 +74,10 @@ class Discover:
     async def setup_db(self):
         # The vector extension is created by a superuser in the Deploy Config workflow
         self.api_pool = await self.create_pool()
-        async with self.api_pool.acquire() as conn:
+        async with self.api_pool.acquire() as conn, conn.transaction():
+            # Each service sets up at start; concurrent CREATE ... IF NOT EXISTS on the same table
+            # can still collide, so services take turns
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext('discover_setup_db'))")
             await conn.execute("""CREATE TABLE IF NOT EXISTS content_moderation (
                 content_id bigint,
                 sha256 varchar(80) not null primary key,

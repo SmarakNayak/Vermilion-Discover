@@ -96,4 +96,50 @@ class Audio:
         return self.model.encode_query([text])[0]
 
 
-MODALITIES = [Visual, Audio]
+class Text:
+    """What inscriptions say: text, HTML, code and JSON files. EmbeddingGemma 2 embeds them and text
+    queries into one 768-dimension space; it won the text bake-off on both code and prose queries."""
+    name = "text"
+    dim = 768
+    model_id = "google/embeddinggemma-2"
+    model_revision = "f9972ac22e696a105c482202646979e33e4b5a1e"
+    # Text and code formats, judged by their first inscription's decoded text (ordpg's o.text).
+    # Skipped: SVGs (visual), names such as bitmap and .sats (content_category 'namespace'), and
+    # protocol operations such as BRC-20 transfers, which are JSON with "p" and "op" keys and make up
+    # nearly all JSON inscriptions. BM25 search covers names and protocol fields exactly.
+    content_filter = r"""o.text is not null and o.content_category <> 'namespace'
+        and (c.content_type like 'text/%' or split_part(c.content_type, ';', 1) in
+             ('application/json', 'application/javascript', 'application/x-javascript',
+              'application/xml', 'application/ld+json'))
+        and not (o.text ~ '"p"\s*:' and o.text ~ '"op"\s*:')"""
+    screenshots = False
+    hnsw = True
+    batch = 8
+    # Long files are cut before tokenising, then at the token limit the bake-off measured
+    max_chars = 8000
+    max_tokens = 1024
+
+    def __init__(self):
+        self.model = SentenceTransformer(self.model_id, revision=self.model_revision)
+        self.model.max_seq_length = self.max_tokens
+
+    def embed_rows(self, rows):
+        """(embedded, failed) for content rows: embedded is [(row, vector)], failed is [(row, error)]."""
+        failed, texts, text_rows = [], [], []
+        for row in rows:
+            try:
+                text = decompress(row["content"], row["content_encoding"]).decode("utf-8")[:self.max_chars]
+                if not text.strip():
+                    raise ValueError("no text")
+                texts.append(text)
+                text_rows.append(row)
+            except Exception as e:
+                failed.append((row, e))
+        vectors = self.model.encode(texts, prompt_name="Document", batch_size=self.batch) if texts else []
+        return list(zip(text_rows, vectors)), failed
+
+    def embed_query(self, text):
+        return self.model.encode([text], prompt_name="SearchQuery")[0]
+
+
+MODALITIES = [Visual, Audio, Text]

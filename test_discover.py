@@ -1,12 +1,15 @@
-# Run with: venv/bin/python -m unittest test_discover
+# Run with any service's venv, e.g.: venvs/visual/bin/python -m unittest test_discover
 import gzip
 import unittest
 from io import BytesIO
+from pathlib import Path
 
 import brotli
 from PIL import Image
 
 from media import MAX_DECOMPRESSED, decompress, open_image
+from modalities import MODALITIES
+from services import SERVICES
 
 
 class DecompressTest(unittest.TestCase):
@@ -35,6 +38,15 @@ class OpenImageTest(unittest.TestCase):
         self.assertLess(len(buffer.getvalue()), 1 << 20)
         with self.assertRaises(Image.DecompressionBombError):
             open_image(buffer.getvalue())
+
+
+class ServicesTest(unittest.TestCase):
+    def test_every_service_has_requirements_and_every_modality_a_service(self):
+        # The deploy workflow builds one venv per service from requirements/<service>.txt
+        requirements = Path(__file__).parent / "requirements"
+        self.assertEqual({p.stem for p in requirements.glob("*.txt")} - {"base"}, set(SERVICES))
+        self.assertEqual({m.name for m in MODALITIES} | {"moderation"}, set(SERVICES))
+        self.assertEqual(len(set(SERVICES.values())), len(SERVICES))
 
 
 if __name__ == "__main__":

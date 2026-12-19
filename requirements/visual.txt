@@ -1,0 +1,5 @@
+-r base.txt
+# Clipstral was validated end to end on this version
+transformers==5.11.0
+# Clipstral's image preprocessing resizes with OpenCV
+opencv-python-headless

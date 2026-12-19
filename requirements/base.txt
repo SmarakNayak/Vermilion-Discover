@@ -1,21 +1,17 @@
+# What every Discover service needs. Each service installs its own file in this directory, which
+# adds its model's library versions on top: models pin different transformers versions, so each
+# service has its own venv.
 # CPU builds of torch, torchvision and torchcodec: the servers have no GPU
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch==2.16.0
 torchvision==0.29.2
 torchcodec==1.0.0
-# WeMM-Omni-9B, the audio model, requires exactly this transformers; Clipstral and the moderation
-# classifier work on it too
-transformers==5.11.0
 sentence_transformers==6.3.0
-# WeMM-Omni-9B's model code imports these; Discover also writes decoded audio with soundfile
-qwen-vl-utils
-requests
+# Decoded audio is written with soundfile (media.py)
 soundfile
 # The NSFW classifier used for moderation is a timm model
 timm
 Pillow>=11.3.0
-# Clipstral's image preprocessing resizes with OpenCV
-opencv-python-headless
 # Rasterises plain SVG inscriptions, without fetching external resources
 resvg_py
 # Decompresses brotli-encoded inscriptions

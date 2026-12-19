@@ -1,0 +1,3 @@
+-r base.txt
+# EmbeddingGemma 2 is a newer architecture than transformers 5.11 knows; the bake-off ran it on this
+transformers==5.27.1
