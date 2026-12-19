@@ -7,6 +7,8 @@
 #   content is never embedded. For the visual modality, a screenshot pass stands in for content
 #   it couldn't embed.
 import asyncio
+import os
+import threading
 import time
 
 import asyncpg
@@ -30,6 +32,10 @@ HNSW_MAX_SCAN_TUPLES = 50000
 # Filters that narrow results to a small set (a collection): rank every candidate exactly
 # instead of walking the HNSW graph, which could give up before finding n matches
 SELECTIVE_FILTERS = {"collection", "parent"}
+# Passes backfill for weeks, so they run at lower CPU priority than the API's query embedding and
+# than ord and Postgres. Linux applies nice per thread, and threads inherit it from the thread that
+# starts them, so this covers the torch worker threads a pass starts too.
+PASS_NICE = 10
 BLOCKED = "coalesce(m.human_override_moderation_flag, m.automated_moderation_flag) like 'BLOCKED%'"
 
 
@@ -51,6 +57,11 @@ def build_filter(filters, first_param):
     if filters.get("max_height") is not None:
         add("o.genesis_height <= {}", int(filters["max_height"]))
     return " AND ".join(clauses), args
+
+
+def lower_priority():
+    """Lowers the calling pass thread, and the threads it goes on to start, to PASS_NICE."""
+    os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), PASS_NICE)
 
 
 def table(modality):
@@ -137,6 +148,7 @@ class Discover:
     async def run_moderation(self):
         """A verdict for every content file: raster images through the classifier, which may
         block them; everything else safe. Files that can't be read are UNKNOWN."""
+        lower_priority()
         moderator = Moderator()
         pool = await self.create_pool()
         while not self.stop:
@@ -169,6 +181,7 @@ class Discover:
     async def run_embedding(self, modality):
         """Embeds the content a modality accepts into its table, never past the moderation
         cursor, skipping blocked content. The visual modality then falls back to screenshots."""
+        lower_priority()
         pool = await self.create_pool()
         moderator = Moderator() if modality.screenshots else None
         while not self.stop:
