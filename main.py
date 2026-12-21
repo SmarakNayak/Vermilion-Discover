@@ -10,13 +10,13 @@ from fastapi import FastAPI, HTTPException, Request
 
 from discover import Discover
 from modalities import MODALITIES
-from services import SERVICES
+from services import CORE_SHARE, SERVICES
 
 service = os.getenv("DISCOVER_SERVICE") or "visual"
 if service not in SERVICES:
     raise SystemExit(f"DISCOVER_SERVICE must be one of {', '.join(SERVICES)}")
-# The services share the machine's cores evenly instead of each starting a thread per core
-torch.set_num_threads(max(1, (os.cpu_count() or 1) // len(SERVICES)))
+# The services share the machine's cores instead of each starting a thread per core
+torch.set_num_threads(max(1, int((os.cpu_count() or 1) * CORE_SHARE[service])))
 
 print(f"Creating {service} service")
 config_path = os.getenv("DISCOVER_CONFIG_PATH") or "ord.yaml"

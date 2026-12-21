@@ -9,7 +9,7 @@ from PIL import Image
 
 from media import MAX_DECOMPRESSED, decompress, open_image
 from modalities import MODALITIES
-from services import SERVICES
+from services import CORE_SHARE, SERVICES
 
 
 class DecompressTest(unittest.TestCase):
@@ -47,6 +47,7 @@ class ServicesTest(unittest.TestCase):
         self.assertEqual({p.stem for p in requirements.glob("*.txt")} - {"base"}, set(SERVICES))
         self.assertEqual({m.name for m in MODALITIES} | {"moderation"}, set(SERVICES))
         self.assertEqual(len(set(SERVICES.values())), len(SERVICES))
+        self.assertEqual(set(CORE_SHARE), set(SERVICES))
 
 
 if __name__ == "__main__":

@@ -6,6 +6,11 @@
 #
 # No dependencies, so the deploy workflow runs it with the system python3 to list the services.
 SERVICES = {"visual": 4080, "moderation": 4081, "audio": 4082, "text": 4083}
+# Each service's share of the machine's cores, for its torch threads. Moderation gets half: it gates
+# every embedding pass, and 16 threads instead of 8 classified 44% more images (on green's 32 cores,
+# 2026-12-21; batching made no difference). The shares add up to more than one because audio and
+# text sit mostly idle, waiting on moderation's cursor.
+CORE_SHARE = {"visual": 1 / 4, "moderation": 1 / 2, "audio": 1 / 4, "text": 1 / 4}
 
 if __name__ == "__main__":
     print("\n".join(SERVICES))
