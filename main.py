@@ -66,7 +66,7 @@ async def search_modality(modality_name, search_term, n: int = 9, collection: Op
                           category: Optional[str] = None, min_height: Optional[int] = None, max_height: Optional[int] = None):
     filters = search_filters(collection, parent, category, min_height, max_height)
     m = modality(modality_name)
-    return await discover.search(m, m.embed_query(search_term), min(n, 50), filters)
+    return await discover.search(m, m.embed_query(search_term), min(n, 50), filters, search_term if m.keywords else None)
 
 
 # Content like a content file's, in this modality's embedding space
