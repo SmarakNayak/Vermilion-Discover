@@ -301,7 +301,9 @@ class Discover:
                       -- filtering on sha256, instead of looking the sha256 up
                       ORDER BY o.sequence_number + 0 LIMIT 1
                     ) o
-                    ORDER BY h.distance"""
+                    -- "+ 0" again: iterative HNSW scans return only roughly sorted rows, but the planner
+                    -- trusts their order and skips this sort
+                    ORDER BY h.distance + 0"""
         async with self.api_pool.acquire() as conn:
             async with conn.transaction(readonly=True):
                 await conn.execute(f"SET LOCAL hnsw.ef_search = {HNSW_EF_SEARCH}")
