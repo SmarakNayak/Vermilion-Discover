@@ -34,27 +34,6 @@ HNSW_MAX_SCAN_TUPLES = 50000
 # Filters that narrow results to a small set (a collection): rank every candidate exactly
 # instead of walking the HNSW graph, which could give up before finding n matches
 SELECTIVE_FILTERS = {"collection", "parent"}
-# Blended searches (modalities with keywords) rank each half's top results, then combine them by
-# reciprocal rank fusion: a result scores 1 / (RRF_K + rank) in each list it's in, summed, so one
-# both halves found comes first. Ranks, not scores, so BM25 and cosine never need a common scale.
-BLEND_CANDIDATES = 100
-RRF_K = 60
-# BM25 over ordpg's ordinals_full_search_idx: a match in any field counts; collection names and
-# symbols weigh most, then protocol and sat fields, then text and metadata. The NOT
-# is_brc20_operation(text) matches the index's partial predicate, which Postgres needs before it
-# will use the index. {q} is the query's parameter.
-BM25_MATCH = """NOT is_brc20_operation(o.text) AND (
-    o.text ||| {q}::text
-    OR o.collection_name ||| {q}::text::pdb.boost(3)
-    OR o.collection_symbol ||| {q}::text::pdb.boost(3)
-    OR o.metaprotocol ||| {q}::text::pdb.boost(2)
-    OR o.spaced_rune ||| {q}::text::pdb.boost(2)
-    OR o.satributes ||| {q}::text::pdb.boost(2)
-    OR o.charms ||| {q}::text::pdb.boost(2)
-    OR o.on_chain_metadata ||| {q}::text
-    OR o.off_chain_metadata ||| {q}::text
-    OR o.raw_properties ||| {q}::text
-    OR o.content_type ||| {q}::text)"""
 # Passes backfill for weeks, so they run at lower CPU priority than the API's query embedding and
 # than ord and Postgres. Linux applies nice per thread, and threads inherit it from the thread that
 # starts them, so this covers the torch worker threads a pass starts too.
@@ -293,12 +272,11 @@ class Discover:
             ON CONFLICT (sha256) DO NOTHING""", [(sha, cid, source, HalfVector(v)) for sha, cid, source, v in rows])
 
     # 3. Search
-    async def search(self, modality, embedding, n, filters=None, keywords=None):
+    async def search(self, modality, embedding, n, filters=None):
         """Inscriptions whose content is nearest to embedding in a modality, best first,
         optionally restricted by filters (collection, parent, category, min_height, max_height).
         Each result is the first inscription with that content that matches the filters;
-        distance is the cosine similarity. With keywords, BM25 matches for them are blended in
-        and distance is the blended score instead: higher is still better."""
+        distance is the cosine similarity."""
         filters = {k: v for k, v in (filters or {}).items() if v is not None}
         where, filter_args = build_filter(filters, 3)
         t = table(modality)
@@ -315,45 +293,21 @@ class Discover:
             hits = f"""SELECT e.sha256, e.embedding <=> $1 AS distance FROM {t} e
                        WHERE EXISTS (SELECT 1 FROM ordinals_full_t o WHERE o.sha256 = e.sha256 AND {where})
                        ORDER BY e.embedding <=> $1 LIMIT $2"""
-        args = [HalfVector(np.asarray(embedding, dtype=np.float32).ravel()), n, *filter_args]
-        ctes = [f"hits AS MATERIALIZED ({hits})"]
-        if keywords is None:
-            ctes.append("ranked AS (SELECT sha256, 1 - distance AS score FROM hits)")
-        else:
-            args[1] = BLEND_CANDIDATES
-            q, limit = f"${len(args) + 1}", f"${len(args) + 2}"
-            args += [keywords, n]
-            ctes += [
-                f"""bm25 AS MATERIALIZED (
-                      SELECT o.sha256, pdb.score(o.sequence_number) AS score FROM ordinals_full_t o
-                      WHERE {BM25_MATCH.format(q=q)} {"AND " + where if where else ""}
-                      ORDER BY pdb.score(o.sequence_number) DESC LIMIT $2)""",
-                # BM25 ranks inscriptions: each content file takes its best one's rank. Only content
-                # with a verdict that isn't blocked, as in the embedding tables.
-                f"""keyword AS (
-                      SELECT b.sha256, row_number() OVER (ORDER BY max(b.score) DESC) AS rank FROM bm25 b
-                      JOIN content_moderation m ON m.sha256 = b.sha256
-                      WHERE NOT coalesce({BLOCKED}, false) GROUP BY b.sha256)""",
-                "dense AS (SELECT sha256, row_number() OVER (ORDER BY distance) AS rank FROM hits)",
-                f"""ranked AS MATERIALIZED (
-                      SELECT sha256, (coalesce(1.0 / ({RRF_K} + d.rank), 0) + coalesce(1.0 / ({RRF_K} + k.rank), 0))::float8 AS score
-                      FROM dense d FULL JOIN keyword k USING (sha256)
-                      ORDER BY score DESC LIMIT {limit})"""]
-        query = f"""WITH {", ".join(ctes)}
-                    SELECT o.*, r.score AS distance FROM ranked r
+        query = f"""WITH hits AS MATERIALIZED ({hits})
+                    SELECT o.*, 1 - h.distance AS distance FROM hits h
                     CROSS JOIN LATERAL (
-                      SELECT * FROM ordinals_full_v o WHERE o.sha256 = r.sha256 {"AND " + where if where else ""}
+                      SELECT * FROM ordinals_full_v o WHERE o.sha256 = h.sha256 {"AND " + where if where else ""}
                       -- "+ 0": ordering by the bare primary key makes the planner walk it end to end
                       -- filtering on sha256, instead of looking the sha256 up
                       ORDER BY o.sequence_number + 0 LIMIT 1
                     ) o
-                    ORDER BY r.score DESC"""
+                    ORDER BY h.distance"""
         async with self.api_pool.acquire() as conn:
             async with conn.transaction(readonly=True):
                 await conn.execute(f"SET LOCAL hnsw.ef_search = {HNSW_EF_SEARCH}")
                 await conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
                 await conn.execute(f"SET LOCAL hnsw.max_scan_tuples = {HNSW_MAX_SCAN_TUPLES}")
-                records = await conn.fetch(query, *args)
+                records = await conn.fetch(query, HalfVector(np.asarray(embedding, dtype=np.float32).ravel()), n, *filter_args)
         return [dict(record) for record in records]
 
     async def similar(self, modality, sha256, n, filters=None):

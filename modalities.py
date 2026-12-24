@@ -32,8 +32,6 @@ class Visual:
     screenshots = True
     # Searched through an HNSW index
     hnsw = True
-    # Its searches blend in BM25 keyword matches (discover.py)
-    keywords = False
     batch = 8
 
     def __init__(self):
@@ -85,7 +83,6 @@ class Audio:
     # pgvector indexes at most 4,000 dimensions. There are only about 1,500 audio files, so an
     # exact scan is fast anyway.
     hnsw = False
-    keywords = False
 
     def __init__(self):
         # bf16 halves its memory, to about 18 GB
@@ -117,8 +114,7 @@ class Text:
     # Text and code formats, judged by their first inscription's decoded text (ordpg's o.text).
     # Skipped: SVGs (visual), names such as bitmap and .sats (content_category 'namespace'), and
     # protocol operations such as BRC-20 transfers, which are JSON with "p" and "op" keys and make up
-    # nearly all JSON inscriptions. Its searches blend in BM25, which covers names, collections
-    # and protocol fields exactly.
+    # nearly all JSON inscriptions. Finding things by name or metadata is ordpg's job, not search here.
     content_filter = r"""o.text is not null and o.content_category <> 'namespace'
         and (c.content_type like 'text/%' or split_part(c.content_type, ';', 1) in
              ('application/json', 'application/javascript', 'application/x-javascript',
@@ -126,7 +122,6 @@ class Text:
         and not (o.text ~ '"p"\s*:' and o.text ~ '"op"\s*:')"""
     screenshots = False
     hnsw = True
-    keywords = True
     batch = 8
     # Long files are cut before tokenising, then at the token limit the bake-off measured
     max_chars = 8000
