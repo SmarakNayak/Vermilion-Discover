@@ -10,6 +10,7 @@ import asyncio
 import os
 import threading
 import time
+import traceback
 
 import asyncpg
 import numpy as np
@@ -17,6 +18,7 @@ import yaml
 from pgvector import HalfVector
 from pgvector.asyncpg import register_vector
 
+from batches import run_batch
 from media import decompress, open_image
 from moderation import Moderator
 
@@ -58,6 +60,16 @@ BM25_MATCH = """NOT is_brc20_operation(o.text) AND (
 # starts them, so this covers the torch worker threads a pass starts too.
 PASS_NICE = 10
 BLOCKED = "coalesce(m.human_override_moderation_flag, m.automated_moderation_flag) like 'BLOCKED%'"
+
+
+def run_pass(coroutine):
+    """Runs a pass in its thread. A pass that dies takes the process with it: otherwise the API keeps
+    serving, systemd sees a healthy service, and nothing embeds or moderates new content."""
+    try:
+        asyncio.run(coroutine)
+    except BaseException:
+        traceback.print_exc()
+        os._exit(1)  # sys.exit would only end this thread
 
 
 def build_filter(filters, first_param):
@@ -191,8 +203,12 @@ class Discover:
                     image_rows.append(row)
                 except Exception:
                     flags.append((row["content_id"], row["sha256"], "UNKNOWN_AUTOMATED", "", 0))
-            for row, (flag, score) in zip(image_rows, moderator.verdicts(images)):
+            verdicts, failed = run_batch(moderator.verdicts, image_rows, images)
+            for row, (flag, score) in verdicts:
                 flags.append((row["content_id"], row["sha256"], flag, "nsfw", score))
+            for row, error in failed:
+                print(f"moderation: couldn't classify {row['sha256']} ({row['content_type']}): {type(error).__name__}: {error}", flush=True)
+                flags.append((row["content_id"], row["sha256"], "UNKNOWN_AUTOMATED", "", 0))
             async with pool.acquire() as conn:
                 async with conn.transaction():
                     await self.insert_moderation_flags(conn, flags)
@@ -259,12 +275,14 @@ class Discover:
                 keep.append(row)
             except Exception as e:
                 print(f"{modality.name}: couldn't open screenshot of {row['sha256']}: {type(e).__name__}: {e}", flush=True)
-        verdicts = moderator.verdicts(images) if images else []
-        safe = [(row, image) for row, image, (flag, _) in zip(keep, images, verdicts) if flag == "SAFE_AUTOMATED"]
-        vectors = modality.embed_images([image for _, image in safe])
+        verdicts, unclassified = run_batch(moderator.verdicts, list(zip(keep, images)), images)
+        safe = [shot for shot, (flag, _) in verdicts if flag == "SAFE_AUTOMATED"]
+        embedded, unembedded = run_batch(modality.embed_images, safe, [image for _, image in safe])
+        for (row, _), error in unclassified + unembedded:
+            print(f"{modality.name}: couldn't embed screenshot of {row['sha256']}: {type(error).__name__}: {error}", flush=True)
         async with pool.acquire() as conn:
             async with conn.transaction():
-                await self.insert_embeddings(conn, modality, [(row["sha256"], row["content_id"], "screenshot", v) for (row, _), v in zip(safe, vectors)])
+                await self.insert_embeddings(conn, modality, [(row["sha256"], row["content_id"], "screenshot", v) for (row, _), v in embedded])
                 await self.set_cursor(conn, name, rows[-1]["content_id"] if len(rows) == SCREENSHOT_BATCH else until)
         return len(rows)
 

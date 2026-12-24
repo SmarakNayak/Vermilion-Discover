@@ -1,5 +1,7 @@
 # Run with any service's venv, e.g.: venvs/visual/bin/python -m unittest test_discover
 import gzip
+import subprocess
+import sys
 import unittest
 from io import BytesIO
 from pathlib import Path
@@ -7,8 +9,9 @@ from pathlib import Path
 import brotli
 from PIL import Image
 
+from batches import run_batch
 from media import MAX_DECOMPRESSED, decompress, open_image
-from modalities import MODALITIES
+from modalities import MODALITIES, Text
 from services import CORE_SHARE, SERVICES
 
 
@@ -38,6 +41,79 @@ class OpenImageTest(unittest.TestCase):
         self.assertLess(len(buffer.getvalue()), 1 << 20)
         with self.assertRaises(Image.DecompressionBombError):
             open_image(buffer.getvalue())
+
+
+class FakeModel:
+    """Records what it's asked to encode, and fails on text containing "poison"."""
+    def __init__(self):
+        self.seen = []
+
+    def encode(self, inputs, **_):
+        self.seen.extend(inputs)
+        if any("poison" in i["text"] for i in inputs):
+            raise ImportError("poison")
+        return [[1.0]] * len(inputs)
+
+    encode_query = encode
+
+
+def with_fake_model(modality):
+    m = modality.__new__(modality)  # skips __init__, which loads the real model
+    m.model = FakeModel()
+    return m
+
+
+class TextInputTest(unittest.TestCase):
+    # A bare string that looks like a media link is downloaded by sentence-transformers
+    url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+    def test_queries_are_never_bare_strings(self):
+        for modality in MODALITIES:
+            m = with_fake_model(modality)
+            m.embed_query(self.url)
+            self.assertEqual(m.model.seen, [{"text": self.url}], modality.name)
+
+    def test_files_are_never_bare_strings_and_a_bad_one_is_skipped(self):
+        m = with_fake_model(Text)
+        rows = [{"content": c, "content_encoding": None} for c in (self.url.encode(), b"poison", b"gm")]
+        embedded, failed = m.embed_rows(rows)
+        self.assertEqual([row["content"] for row, _ in embedded], [self.url.encode(), b"gm"])
+        self.assertEqual([row["content"] for row, _ in failed], [b"poison"])
+        self.assertTrue(all(isinstance(i, dict) for i in m.model.seen))
+
+
+class RunBatchTest(unittest.TestCase):
+    @staticmethod
+    def invert(items):
+        return [1 / i for i in items]
+
+    def test_only_bad_items_fail(self):
+        done, failed = run_batch(self.invert, ["a", "b", "c"], [1, 0, 2])
+        self.assertEqual(done, [("a", 1), ("c", 0.5)])
+        self.assertEqual([row for row, _ in failed], ["b"])
+
+    def test_raises_when_every_item_fails(self):
+        with self.assertRaises(ZeroDivisionError):
+            run_batch(self.invert, ["a", "b"], [0, 0])
+
+    def test_one_bad_item_alone_is_skipped(self):
+        done, failed = run_batch(self.invert, ["a"], [0])
+        self.assertEqual((done, len(failed)), ([], 1))
+        self.assertEqual(run_batch(self.invert, [], []), ([], []))
+
+
+class RunPassTest(unittest.TestCase):
+    def test_a_dead_pass_ends_the_process(self):
+        code = """
+import threading, time
+from discover import run_pass
+async def broken(): raise ValueError("pass died")
+threading.Thread(target=run_pass, args=(broken(),)).start()
+time.sleep(60)
+"""
+        result = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).parent, capture_output=True, text=True, timeout=50)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ValueError: pass died", result.stderr)
 
 
 class ServicesTest(unittest.TestCase):

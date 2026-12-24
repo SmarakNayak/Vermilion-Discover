@@ -4,7 +4,15 @@ import numpy as np
 import torch
 from sentence_transformers import SentenceTransformer
 
+from batches import run_batch
 from media import audio_file, decompress, open_image, to_image, video_file
+
+
+def as_text(text):
+    """Marks a string as text for encode(). Given a bare string, sentence-transformers downloads it if
+    it looks like a link to an image, audio or video, and opens it if it's the path of one. Text from
+    inscriptions and search queries must always go through here."""
+    return {"text": text}
 
 
 class Visual:
@@ -46,15 +54,15 @@ class Visual:
                     image_rows.append(row)
             except Exception as e:
                 failed.append((row, e))
-        embedded.extend(zip(image_rows, self.embed_images(images)))
-        return embedded, failed
+        done, bad = run_batch(self.embed_images, image_rows, images)
+        return embedded + done, failed + bad
 
     def embed_images(self, images):
         out = [self.model.encode(images[i:i + self.batch]) for i in range(0, len(images), self.batch)]
         return np.concatenate(out) if out else np.empty((0, self.dim), dtype=np.float32)
 
     def embed_query(self, text):
-        return self.model.encode([text])[0]
+        return self.model.encode([as_text(text)])[0]
 
     def embed_uploaded_image(self, binary):
         return self.embed_images([open_image(binary)])[0]
@@ -96,7 +104,7 @@ class Audio:
         return embedded, failed
 
     def embed_query(self, text):
-        return self.model.encode_query([text])[0]
+        return self.model.encode_query([as_text(text)])[0]
 
 
 class Text:
@@ -136,15 +144,15 @@ class Text:
                 text = decompress(row["content"], row["content_encoding"]).decode("utf-8")[:self.max_chars]
                 if not text.strip():
                     raise ValueError("no text")
-                texts.append(text)
+                texts.append(as_text(text))
                 text_rows.append(row)
             except Exception as e:
                 failed.append((row, e))
-        vectors = self.model.encode(texts, prompt_name="Document", batch_size=self.batch) if texts else []
-        return list(zip(text_rows, vectors)), failed
+        done, bad = run_batch(lambda batch: self.model.encode(batch, prompt_name="Document", batch_size=self.batch), text_rows, texts)
+        return done, failed + bad
 
     def embed_query(self, text):
-        return self.model.encode([text], prompt_name="SearchQuery")[0]
+        return self.model.encode([as_text(text)], prompt_name="SearchQuery")[0]
 
 
 MODALITIES = [Visual, Audio, Text]

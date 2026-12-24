@@ -1,4 +1,3 @@
-import asyncio
 import os
 import threading
 from contextlib import asynccontextmanager
@@ -8,7 +7,7 @@ import torch
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 
-from discover import Discover
+from discover import Discover, run_pass
 from modalities import MODALITIES
 from services import CORE_SHARE, SERVICES
 
@@ -30,7 +29,7 @@ discover = Discover(config_path, list(modalities.values()))
 async def lifespan(app: FastAPI):
     await discover.setup_db()
     passes = [discover.run_moderation()] if service == "moderation" else [discover.run_embedding(m) for m in discover.modalities]
-    threads = [threading.Thread(target=asyncio.run, args=(p,)) for p in passes]
+    threads = [threading.Thread(target=run_pass, args=(p,)) for p in passes]
     for thread in threads:
         thread.start()
     yield  # the API serves now
